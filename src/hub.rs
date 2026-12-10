@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::io::TcpServer;
+use crate::io::tcp_server::DEFAULT_QUEUE_LIMIT;
 use crate::keybind::Action;
 use crate::monitor::DeviceMonitor;
 use crate::traits::{
@@ -90,6 +91,10 @@ pub struct IoHub {
 
     /// When device output was last written to the clients.
     last_flush: Option<Instant>,
+
+    /// Bytes of output each TCP client may have queued before it is
+    /// disconnected as too slow.
+    queue_limit: usize,
 }
 
 const OUTPUT_BATCH_MAX: usize = 4096;
@@ -137,6 +142,7 @@ impl IoHub {
             pending_output: Vec::new(),
             flush_interval: DEFAULT_FLUSH_INTERVAL,
             last_flush: None,
+            queue_limit: DEFAULT_QUEUE_LIMIT,
         };
 
         if let Some(s) = &mut io_hub.server {
@@ -181,6 +187,7 @@ impl IoHub {
         self.flush_output();
         let token = self.next_free_token();
         let addr = instance.addr_as_string();
+        instance.set_queue_limit(self.queue_limit);
 
         if let Err(e) = instance.connect(&mut self.poll, token) {
             error!("Hub({:?}): {} Failed to register {}", token, addr, e);
@@ -249,6 +256,7 @@ impl IoHub {
                     token,
                     client.addr_as_string()
                 );
+                client.send_queued();
                 client.disconnect(&mut self.poll);
             }
         }
@@ -393,6 +401,13 @@ impl IoHub {
 
     pub fn set_flush_interval(&mut self, interval: Duration) {
         self.flush_interval = interval;
+    }
+
+    pub fn set_queue_limit(&mut self, limit: usize) {
+        self.queue_limit = limit;
+        if let Some(m) = &mut self.monitor {
+            m.set_queue_limit(limit);
+        }
     }
 
     fn has_pending_output(&self) -> bool {
@@ -703,9 +718,20 @@ impl IoHub {
                 }
             }
         } else if self.instances.contains_key(&token_event) {
+            if event.is_writable()
+                && let Some(client) = self.instances.get_mut(&token_event)
+            {
+                client.send_queued();
+            }
             // NOTICE: The 'console' is also a client
             if !self.device_write_blocked {
                 self.drain_client(token_event);
+            }
+        } else if let Some(m) = &mut self.monitor
+            && m.has_client(token_event)
+        {
+            if event.is_writable() {
+                m.send_queued(token_event);
             }
         } else {
             // With edge-triggered epoll, stale events can arrive for tokens that were
@@ -810,6 +836,9 @@ impl IoHub {
             trace!("Checking quit_requested: {}", self.quit_requested);
             if self.quit_requested {
                 self.flush_output();
+                for client in self.instances.values_mut() {
+                    client.send_queued();
+                }
                 info!("Quit requested - exiting hub.run()");
                 return Ok(());
             }

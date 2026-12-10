@@ -102,6 +102,14 @@ character such as the echo of a keystroke is not delayed. Serial adapters that
 deliver one byte per read would otherwise send one TCP segment per byte.
 \fB0\fR writes every device read right away. Default: \fB10\fR
 .TP
+.B \-\-client\-queue\-limit " " \fIBYTES\fR
+Output that a TCP client has not read yet is queued for it, so a client that
+pauses does not lose output and never slows down the device. A client with
+more than \fIBYTES\fR queued is disconnected as too slow, and the drop is
+logged as a warning. The default of \fB1048576\fR is about 90 seconds of
+output at 115200 baud. \fB0\fR disconnects a client as soon as its socket
+send buffer is full.
+.TP
 .BR \-b ", " \-\-baudrate " " \fIBAUDRATE\fR
 Set the baud rate for serial connections. Default: \fB115200\fR
 .TP

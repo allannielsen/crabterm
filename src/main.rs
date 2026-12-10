@@ -226,6 +226,14 @@ fn main() -> std::io::Result<()> {
                 .value_parser(value_parser!(u64)),
         )
         .arg(
+            Arg::new("client-queue-limit")
+                .long("client-queue-limit")
+                .value_name("BYTES")
+                .help("Output a TCP client may have queued before it is disconnected as too slow")
+                .default_value("1048576")
+                .value_parser(value_parser!(usize)),
+        )
+        .arg(
             Arg::new("baudrate")
                 .short('b')
                 .long("baudrate")
@@ -606,6 +614,7 @@ fn main() -> std::io::Result<()> {
     hub.set_flush_interval(Duration::from_millis(
         *matches.get_one::<u64>("flush-interval").unwrap(),
     ));
+    hub.set_queue_limit(*matches.get_one::<usize>("client-queue-limit").unwrap());
 
     if !headless {
         let filter_chain = FilterChain::new(&config.settings);

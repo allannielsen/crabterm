@@ -1,9 +1,10 @@
 use crate::io::ws_client::WsClient;
 use crate::traits::{IoInstance, IoResult};
-use log::{error, info};
+use log::{error, info, warn};
 use mio::net::{TcpListener, TcpStream};
 use mio::{Interest, Poll, Token};
-use std::io::{ErrorKind, Read, Result, Write};
+use std::collections::VecDeque;
+use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::{IpAddr, Shutdown, SocketAddr};
 
 pub struct TcpServer {
@@ -77,6 +78,8 @@ impl TcpServer {
                     addr,
                     connected: true,
                     read_only: self.read_only,
+                    queue: VecDeque::new(),
+                    queue_limit: DEFAULT_QUEUE_LIMIT,
                 };
                 Some(Box::new(client))
             }
@@ -91,11 +94,17 @@ impl TcpServer {
     }
 }
 
+pub const DEFAULT_QUEUE_LIMIT: usize = 1024 * 1024;
+
+const QUEUE_KEEP_CAPACITY: usize = 64 * 1024;
+
 pub struct TcpClient {
     stream: TcpStream,
     addr: SocketAddr,
     connected: bool,
     read_only: bool,
+    queue: VecDeque<u8>,
+    queue_limit: usize,
 }
 
 impl TcpClient {
@@ -110,7 +119,11 @@ impl TcpClient {
 impl IoInstance for TcpClient {
     fn connect(&mut self, poll: &mut Poll, token: Token) -> Result<()> {
         poll.registry()
-            .register(&mut self.stream, token, Interest::READABLE)
+            .register(
+                &mut self.stream,
+                token,
+                Interest::READABLE | Interest::WRITABLE,
+            )
             .map_err(|e| {
                 error!("{}: Register error: {}", self.addr, e);
                 e
@@ -166,18 +179,61 @@ impl IoInstance for TcpClient {
     }
 
     fn write(&mut self, buf: &[u8]) -> Result<IoResult> {
-        match self.stream.write(buf) {
-            Ok(n) => Ok(IoResult::Data(buf[..n].to_vec())),
+        let rest = if self.queue.is_empty() {
+            match self.stream.write(buf) {
+                Ok(n) => &buf[n..],
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => buf,
+                Err(e) => {
+                    info!("{}: Write error: {}", self.addr, e);
+                    self.close();
+                    return Err(e);
+                }
+            }
+        } else {
+            buf
+        };
 
-            // WouldBlock is also fatal - this is how we ensure that
-            // that we do not attempt back-preasure the device.
-            // AKA: If a client is slower than the device, then it is kicked out.
-            Err(e) => {
-                info!("{}: Write error: {}", self.addr, e);
+        if !rest.is_empty() {
+            let queued = self.queue.len() + rest.len();
+            if queued > self.queue_limit {
+                warn!(
+                    "{}: Client too slow, {} bytes queued (limit {}), disconnecting",
+                    self.addr, queued, self.queue_limit
+                );
                 self.close();
-                Err(e)
+                return Err(Error::new(
+                    ErrorKind::WouldBlock,
+                    "client output queue full",
+                ));
+            }
+            self.queue.extend(rest);
+        }
+
+        Ok(IoResult::Data(buf.to_vec()))
+    }
+
+    fn send_queued(&mut self) {
+        while self.connected && !self.queue.is_empty() {
+            let (head, _) = self.queue.as_slices();
+            match self.stream.write(head) {
+                Ok(0) => break,
+                Ok(n) => {
+                    self.queue.drain(..n);
+                }
+                Err(ref e) if e.kind() == ErrorKind::WouldBlock => break,
+                Err(e) => {
+                    info!("{}: Write error: {}", self.addr, e);
+                    self.close();
+                }
             }
         }
+        if self.queue.is_empty() && self.queue.capacity() > QUEUE_KEEP_CAPACITY {
+            self.queue = VecDeque::new();
+        }
+    }
+
+    fn set_queue_limit(&mut self, limit: usize) {
+        self.queue_limit = limit;
     }
 
     fn flush(&mut self) {
