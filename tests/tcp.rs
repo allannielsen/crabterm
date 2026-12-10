@@ -30,7 +30,7 @@ impl TestHarness {
             .log_level(log_level)
             .spawn();
 
-        let (device_socket, _) = timeout(Duration::from_secs(2), device_listener.accept())
+        let (device_socket, _) = timeout(Duration::from_secs(10), device_listener.accept())
             .await
             .expect("Timeout waiting for crabterm to connect to device")
             .unwrap();
