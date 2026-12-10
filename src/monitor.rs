@@ -35,6 +35,7 @@ pub struct DeviceMonitor {
     record_start_time: Option<chrono::DateTime<Local>>,
     token_start: usize,
     record_active: bool,
+    pending: Vec<u8>,
 }
 
 impl DeviceMonitor {
@@ -52,6 +53,7 @@ impl DeviceMonitor {
             record_start_time: None,
             token_start,
             record_active: false,
+            pending: Vec::new(),
         })
     }
 
@@ -122,12 +124,23 @@ impl DeviceMonitor {
     }
 
     fn broadcast(&mut self, msg: &str) {
-        if msg.is_empty() {
+        if !self.clients.is_empty() {
+            self.pending.extend_from_slice(msg.as_bytes());
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn flush(&mut self) {
+        if self.pending.is_empty() {
             return;
         }
+        let buf = std::mem::take(&mut self.pending);
         let mut disconnected = Vec::new();
         for (token, client) in self.clients.iter_mut() {
-            if client.write_all(msg.as_bytes()) == 0 {
+            if client.write_all(&buf) == 0 {
                 disconnected.push(*token);
             }
         }

@@ -94,6 +94,14 @@ binary frames and input is discarded. Never affected by force\-release.
 Like \fB\-\-rw\-port\-file\fR, but for the WebSocket read\-write port. Requires
 \fB\-\-ws\-rw\-port\fR (or \fB\-\-ws\-port\fR).
 .TP
+.B \-\-flush\-interval " " \fIMS\fR
+Collect device output for up to \fIMS\fR milliseconds before writing it to the
+TCP and WebSocket clients, the local console and the device monitor. Output is written right
+away when nothing was written during the last interval, so an isolated
+character such as the echo of a keystroke is not delayed. Serial adapters that
+deliver one byte per read would otherwise send one TCP segment per byte.
+\fB0\fR writes every device read right away. Default: \fB10\fR
+.TP
 .BR \-b ", " \-\-baudrate " " \fIBAUDRATE\fR
 Set the baud rate for serial connections. Default: \fB115200\fR
 .TP

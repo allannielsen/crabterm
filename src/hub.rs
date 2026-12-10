@@ -78,7 +78,23 @@ pub struct IoHub {
 
     /// Template for announcements (e.g. "MSG-%m")
     announce_template: String,
+
+    /// Device output not yet written to the clients. Serial adapters may
+    /// deliver one byte per read, so output is collected and written in
+    /// batches, which keeps every TCP segment from carrying a single byte.
+    pending_output: Vec<u8>,
+
+    /// Minimum time between two writes of device output to the clients.
+    /// Zero writes every device read right away.
+    flush_interval: Duration,
+
+    /// When device output was last written to the clients.
+    last_flush: Option<Instant>,
 }
+
+const OUTPUT_BATCH_MAX: usize = 4096;
+
+const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
 impl IoHub {
     #[allow(clippy::too_many_arguments)]
@@ -118,6 +134,9 @@ impl IoHub {
             pending_device_write: Vec::new(),
             last_device_status_msg: None,
             announce_template,
+            pending_output: Vec::new(),
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            last_flush: None,
         };
 
         if let Some(s) = &mut io_hub.server {
@@ -159,6 +178,7 @@ impl IoHub {
     }
 
     pub fn add(&mut self, mut instance: Box<dyn IoInstance>) -> Result<()> {
+        self.flush_output();
         let token = self.next_free_token();
         let addr = instance.addr_as_string();
 
@@ -192,6 +212,8 @@ impl IoHub {
             info!("force_release: no read-write server configured, ignoring");
             return;
         }
+
+        self.flush_output();
 
         let rw_rebound = Self::rebind(
             &mut self.poll,
@@ -369,7 +391,59 @@ impl IoHub {
         self.all_clients_announce(&msg);
     }
 
+    pub fn set_flush_interval(&mut self, interval: Duration) {
+        self.flush_interval = interval;
+    }
+
+    fn has_pending_output(&self) -> bool {
+        !self.pending_output.is_empty() || self.monitor.as_ref().is_some_and(|m| m.has_pending())
+    }
+
+    /// Write pending output now if it is due: the batch is full, or nothing
+    /// was written during the last `flush_interval`. An isolated byte, such as
+    /// the echo of a keystroke, is therefore not delayed.
+    fn maybe_flush_output(&mut self) {
+        if !self.has_pending_output() {
+            return;
+        }
+        let due = self.pending_output.len() >= OUTPUT_BATCH_MAX
+            || self
+                .last_flush
+                .is_none_or(|t| t.elapsed() >= self.flush_interval);
+        if due {
+            self.flush_output();
+        }
+    }
+
+    fn flush_output(&mut self) {
+        if !self.has_pending_output() {
+            return;
+        }
+        let buf = std::mem::take(&mut self.pending_output);
+        if !buf.is_empty() {
+            for (_, client) in self.instances.iter_mut() {
+                if client.connected() {
+                    client.write_all(&buf);
+                }
+            }
+        }
+        if let Some(m) = &mut self.monitor {
+            m.flush();
+        }
+        self.last_flush = Some(Instant::now());
+    }
+
+    fn output_timeout(&self) -> Option<Duration> {
+        if !self.has_pending_output() {
+            return None;
+        }
+        Some(self.last_flush.map_or(Duration::ZERO, |t| {
+            self.flush_interval.saturating_sub(t.elapsed())
+        }))
+    }
+
     fn all_clients_announce(&mut self, msg: &str) {
+        self.flush_output();
         info!("Announce: {}", msg.trim());
         if self.announce {
             for (_, client) in self.instances.iter_mut() {
@@ -385,6 +459,7 @@ impl IoHub {
         if let Some(m) = &mut self.monitor {
             m.tx(bytes);
         }
+        self.maybe_flush_output();
         Self::try_device_write(
             &mut *self.device,
             &mut self.pending_device_write,
@@ -569,13 +644,15 @@ impl IoHub {
                         if let Some(m) = &mut self.monitor {
                             m.rx(&buf);
                         }
-                        for (_, client) in self.instances.iter_mut() {
-                            if client.connected() {
-                                client.write_all(&buf);
-                            }
+                        self.pending_output.extend_from_slice(&buf);
+                        if self.pending_output.len() >= OUTPUT_BATCH_MAX {
+                            self.flush_output();
                         }
                     }
-                    Ok(IoResult::None) => break,
+                    Ok(IoResult::None) => {
+                        self.maybe_flush_output();
+                        break;
+                    }
                     Ok(IoResult::Action(_)) => {}
                     Err(e) => {
                         let msg = format!("{}: {}", self.device.addr_as_string(), e);
@@ -701,7 +778,8 @@ impl IoHub {
                 }
             }
 
-            match self.poll.poll(&mut events, Some(tick)) {
+            let timeout = self.output_timeout().map_or(tick, |t| t.min(tick));
+            match self.poll.poll(&mut events, Some(timeout)) {
                 Ok(()) => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     // EINTR - signal received, loop will continue and signal
@@ -726,9 +804,12 @@ impl IoHub {
             }
             trace!("Finished processing timeouts");
 
+            self.maybe_flush_output();
+
             // Check if quit was requested
             trace!("Checking quit_requested: {}", self.quit_requested);
             if self.quit_requested {
+                self.flush_output();
                 info!("Quit requested - exiting hub.run()");
                 return Ok(());
             }

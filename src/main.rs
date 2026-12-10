@@ -50,6 +50,7 @@ fn log_format_console(
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::panic;
 use std::path::PathBuf;
+use std::time::Duration;
 
 mod announce;
 mod hub;
@@ -216,6 +217,14 @@ fn main() -> std::io::Result<()> {
                 .num_args(1),
         )
 
+        .arg(
+            Arg::new("flush-interval")
+                .long("flush-interval")
+                .value_name("MS")
+                .help("Collect device output for up to MS milliseconds before writing it to the clients (0 = write every read)")
+                .default_value("10")
+                .value_parser(value_parser!(u64)),
+        )
         .arg(
             Arg::new("baudrate")
                 .short('b')
@@ -594,6 +603,9 @@ fn main() -> std::io::Result<()> {
         announce,
         announce_template,
     )?;
+    hub.set_flush_interval(Duration::from_millis(
+        *matches.get_one::<u64>("flush-interval").unwrap(),
+    ));
 
     if !headless {
         let filter_chain = FilterChain::new(&config.settings);
