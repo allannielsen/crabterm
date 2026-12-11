@@ -100,6 +100,9 @@ TCP and WebSocket clients, the local console and the device monitor. Output is w
 away when nothing was written during the last interval, so an isolated
 character such as the echo of a keystroke is not delayed. Serial adapters that
 deliver one byte per read would otherwise send one TCP segment per byte.
+While output is collected, crabterm also stops reading the device (for at
+most 50 ms), and reads what arrived meanwhile in one go, instead of waking up
+for every byte.
 \fB0\fR writes every device read right away. Default: \fB10\fR
 .TP
 .B \-\-client\-queue\-limit " " \fIBYTES\fR

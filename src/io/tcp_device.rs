@@ -13,6 +13,9 @@ pub struct TcpDevice {
     connecting: bool,
     /// Token used for poll registration (needed for re-registration)
     token: Option<Token>,
+    registered: bool,
+    read_paused: bool,
+    writable: bool,
 }
 
 impl TcpDevice {
@@ -23,7 +26,30 @@ impl TcpDevice {
             zombie: false,
             connecting: false,
             token: None,
+            registered: false,
+            read_paused: false,
+            writable: false,
         })
+    }
+
+    fn update_interest(&mut self, poll: &mut Poll) -> Result<()> {
+        let (Some(s), Some(token)) = (&mut self.stream, self.token) else {
+            return Ok(());
+        };
+        let interest = match (self.read_paused, self.writable) {
+            (false, false) => Some(Interest::READABLE),
+            (false, true) => Some(Interest::READABLE | Interest::WRITABLE),
+            (true, true) => Some(Interest::WRITABLE),
+            (true, false) => None,
+        };
+        match (interest, self.registered) {
+            (Some(i), true) => poll.registry().reregister(s, token, i)?,
+            (Some(i), false) => poll.registry().register(s, token, i)?,
+            (None, true) => poll.registry().deregister(s)?,
+            (None, false) => {}
+        }
+        self.registered = interest.is_some();
+        Ok(())
     }
 
     fn err_handle_zombie(&mut self, method: &'static str, err: Error) -> Result<IoResult> {
@@ -69,6 +95,9 @@ impl IoInstance for TcpDevice {
         self.stream = Some(s);
         self.connecting = true; // Connection in progress, not yet verified
         self.token = Some(token);
+        self.registered = true;
+        self.read_paused = false;
+        self.writable = false;
 
         // Return WouldBlock to indicate connection is in progress
         Err(Error::new(ErrorKind::WouldBlock, "Connection in progress"))
@@ -94,11 +123,14 @@ impl IoInstance for TcpDevice {
     }
 
     fn disconnect(&mut self, poll: &mut Poll) {
-        if let Some(s) = &mut self.stream {
+        if let Some(s) = &mut self.stream
+            && self.registered
+        {
             poll.registry()
                 .deregister(s)
                 .expect("BUG: Deregister failed!");
         }
+        self.registered = false;
         self.zombie = false;
         self.connecting = false;
         self.stream = None;
@@ -150,15 +182,20 @@ impl IoInstance for TcpDevice {
     }
 
     fn set_writable_interest(&mut self, poll: &mut Poll, writable: bool) -> Result<()> {
-        if let (Some(s), Some(token)) = (&mut self.stream, self.token) {
-            let interest = if writable {
-                Interest::READABLE | Interest::WRITABLE
-            } else {
-                Interest::READABLE
-            };
-            poll.registry().reregister(s, token, interest)?;
+        self.writable = writable;
+        self.update_interest(poll)
+    }
+
+    fn set_read_paused(&mut self, poll: &mut Poll, paused: bool) -> Result<()> {
+        if self.connecting {
+            return Ok(());
         }
-        Ok(())
+        self.read_paused = paused;
+        let result = self.update_interest(poll);
+        if result.is_err() && !paused {
+            self.zombie = true;
+        }
+        result
     }
 
     fn flush(&mut self) {
