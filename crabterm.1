@@ -72,13 +72,36 @@ The file is directly \fBsource\fR\-able in a POSIX shell (setting \fB$pid\fR and
 \fB$port\fR). Requires a read\-write server to be configured.
 .RE
 .TP
+.B \-\-ws\-port " " \fIPORT\fR
+Alias for \fB\-\-ws\-rw\-port\fR; conflicts with it.
+.TP
+.B \-\-ws\-rw\-port " " \fIPORT\fR
+Like \fB\-\-rw\-port\fR, but clients connect with WebSocket (RFC 6455), e.g.
+from a browser or other JavaScript application. Device output is sent as binary
+frames, one per chunk read from the device (set \fBbinaryType\fR to
+\fB"arraybuffer"\fR on the client). The payload of every text or binary frame
+received is forwarded to the device as raw bytes. Ping and close frames are
+answered. Any request path is accepted; sub\-protocols, extensions, TLS
+(\fBwss://\fR) and origin checks are not supported. The WebSocket read\-write
+server is rotated by force\-release together with the read\-write TCP server.
+A value of \fB0\fR binds an OS\-assigned random port.
+.TP
+.B \-\-ws\-ro\-port " " \fIPORT\fR
+Like \fB\-\-ro\-port\fR, but clients connect with WebSocket. Output is sent as
+binary frames and input is discarded. Never affected by force\-release.
+.TP
+.B \-\-ws\-rw\-port\-file " " \fIPATH\fR
+Like \fB\-\-rw\-port\-file\fR, but for the WebSocket read\-write port. Requires
+\fB\-\-ws\-rw\-port\fR (or \fB\-\-ws\-port\fR).
+.TP
 .BR \-b ", " \-\-baudrate " " \fIBAUDRATE\fR
 Set the baud rate for serial connections. Default: \fB115200\fR
 .TP
 .B \-\-headless
 Run in headless/daemon mode. No local console is attached; useful when running
-as a server. Requires at least one of \fB\-\-rw\-port\fR (or \fB\-p\fR) or
-\fB\-\-ro\-port\fR.
+as a server. Requires at least one of \fB\-\-rw\-port\fR (or \fB\-p\fR),
+\fB\-\-ro\-port\fR, \fB\-\-ws\-rw\-port\fR (or \fB\-\-ws\-port\fR) or
+\fB\-\-ws\-ro\-port\fR.
 .TP
 .BR \-d ", " \-\-device " " \fIDEVICE\fR
 Alternative way to specify the device (same as positional argument).

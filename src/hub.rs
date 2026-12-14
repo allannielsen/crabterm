@@ -14,7 +14,7 @@ use crate::keybind::Action;
 use crate::monitor::DeviceMonitor;
 use crate::traits::{
     IoInstance, IoResult, TOKEN_DEV, TOKEN_DYNAMIC_START, TOKEN_MONITOR_SERVER, TOKEN_RO_SERVER,
-    TOKEN_SERVER, TOKEN_SIGNAL,
+    TOKEN_SERVER, TOKEN_SIGNAL, TOKEN_WS_RO_SERVER, TOKEN_WS_SERVER,
 };
 
 /// Configuration for the read-write server that supports force-release.
@@ -50,6 +50,12 @@ pub struct IoHub {
     /// their input is discarded. Never affected by force-release.
     ro_server: Option<TcpServer>,
 
+    /// WebSocket counterparts of the three servers above. The read-write one
+    /// is rotated by force-release together with `server`.
+    ws_server: Option<TcpServer>,
+    ws_rw_config: Option<RwConfig>,
+    ws_ro_server: Option<TcpServer>,
+
     monitor: Option<DeviceMonitor>,
 
     signals: Signals,
@@ -81,6 +87,9 @@ impl IoHub {
         server: Option<TcpServer>,
         rw_config: Option<RwConfig>,
         ro_server: Option<TcpServer>,
+        ws_server: Option<TcpServer>,
+        ws_rw_config: Option<RwConfig>,
+        ws_ro_server: Option<TcpServer>,
         monitor: Option<DeviceMonitor>,
         announce: bool,
         announce_template: String,
@@ -98,6 +107,9 @@ impl IoHub {
             server,
             rw_config,
             ro_server,
+            ws_server,
+            ws_rw_config,
+            ws_ro_server,
             monitor,
             signals,
             quit_requested: false,
@@ -116,12 +128,20 @@ impl IoHub {
             s.register(&mut io_hub.poll, TOKEN_RO_SERVER)?;
         }
 
+        if let Some(s) = &mut io_hub.ws_server {
+            s.register(&mut io_hub.poll, TOKEN_WS_SERVER)?;
+        }
+
+        if let Some(s) = &mut io_hub.ws_ro_server {
+            s.register(&mut io_hub.poll, TOKEN_WS_RO_SERVER)?;
+        }
+
         if let Some(m) = &mut io_hub.monitor {
             m.register(&mut io_hub.poll, TOKEN_MONITOR_SERVER)?;
         }
 
-        // Publish the initial RW port to the port file (if configured).
-        io_hub.write_port_file();
+        // Publish the initial RW ports to the port files (if configured).
+        io_hub.write_port_files();
 
         Ok(io_hub)
     }
@@ -161,66 +181,39 @@ impl IoHub {
         Ok(())
     }
 
-    /// Force-release: tear down the read-write server, disconnect all RW
-    /// clients, and re-bind a fresh RW listener. With a random bind port (0)
+    /// Force-release: re-bind the fresh read-write listeners (TCP and
+    /// WebSocket) and disconnect all RW clients. With a random bind port (0)
     /// this yields a new port each time; with a fixed port the same port is
-    /// re-bound. The new port is published to the port file. Read-only clients
-    /// and the local console are untouched.
+    /// re-bound. The new ports are published to the port files. Read-only
+    /// clients and the local console are untouched.
     fn force_release(&mut self) {
         // Only meaningful if a RW server is configured.
-        if self.server.is_none() {
+        if self.server.is_none() && self.ws_server.is_none() {
             info!("force_release: no read-write server configured, ignoring");
             return;
         }
 
-        let Some(cfg) = self.rw_config.as_ref() else {
-            error!("force_release: read-write server has no configuration, ignoring");
-            return;
-        };
-        let (bind_addr, bind_port) = (cfg.bind_addr, cfg.bind_port);
-
-        // Bind the new listener first so a failure leaves the old one intact.
-        // A random port (0) always yields a fresh free port. For a fixed port
-        // the old listener still holds it, so we drop the old one first and
-        // then rebind the same port.
-        let mut new_server = match TcpServer::new(bind_addr, bind_port) {
-            Ok(s) => s,
-            Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse => {
-                if let Some(mut old) = self.server.take() {
-                    let _ = old.deregister(&mut self.poll);
-                }
-                match TcpServer::new(bind_addr, bind_port) {
-                    Ok(s) => s,
-                    Err(e) => {
-                        error!(
-                            "force_release: failed to re-bind RW listener on port {}: {}",
-                            bind_port, e
-                        );
-                        return;
-                    }
-                }
-            }
-            Err(e) => {
-                error!(
-                    "force_release: failed to bind new RW listener on port {}: {} — keeping existing server",
-                    bind_port, e
-                );
-                return;
-            }
-        };
-
-        if let Err(e) = new_server.register(&mut self.poll, TOKEN_SERVER) {
-            error!("force_release: failed to register new RW listener: {}", e);
+        let rw_rebound = Self::rebind(
+            &mut self.poll,
+            &mut self.server,
+            self.rw_config.as_ref(),
+            TOKEN_SERVER,
+            TcpServer::new,
+            "RW",
+        );
+        let ws_rebound = Self::rebind(
+            &mut self.poll,
+            &mut self.ws_server,
+            self.ws_rw_config.as_ref(),
+            TOKEN_WS_SERVER,
+            TcpServer::new_ws,
+            "WebSocket RW",
+        );
+        if !rw_rebound && !ws_rebound {
             return;
         }
 
-        // Swap in the new listener; deregister and drop the old one (if the
-        // fixed-port path above did not already take it).
-        if let Some(mut old) = self.server.replace(new_server) {
-            let _ = old.deregister(&mut self.poll);
-        }
-
-        // Disconnect all force-releasable clients (RW TCP clients).
+        // Disconnect all force-releasable clients (RW TCP and WebSocket clients).
         let tokens: Vec<Token> = self
             .instances
             .iter()
@@ -238,24 +231,110 @@ impl IoHub {
             }
         }
 
-        // Publish the new port.
-        self.write_port_file();
+        // Publish the new ports.
+        self.write_port_files();
 
-        if let Some(port) = self.server.as_ref().and_then(|s| s.port().ok()) {
+        if rw_rebound && let Some(port) = self.server.as_ref().and_then(|s| s.port().ok()) {
             let msg = format!("Force-release: read-write server now at port {}", port);
+            info!("{}", msg);
+            self.all_clients_announce(&msg);
+        }
+        if ws_rebound && let Some(port) = self.ws_server.as_ref().and_then(|s| s.port().ok()) {
+            let msg = format!(
+                "Force-release: WebSocket read-write server now at port {}",
+                port
+            );
             info!("{}", msg);
             self.all_clients_announce(&msg);
         }
     }
 
+    /// Re-bind the read-write listener in `slot`. Returns true if a new
+    /// listener is now in place. `label` is only used for logging.
+    fn rebind(
+        poll: &mut Poll,
+        slot: &mut Option<TcpServer>,
+        cfg: Option<&RwConfig>,
+        token: Token,
+        bind: fn(IpAddr, u16) -> Result<TcpServer>,
+        label: &str,
+    ) -> bool {
+        if slot.is_none() {
+            return false;
+        }
+
+        let Some(cfg) = cfg else {
+            error!(
+                "force_release: {} server has no configuration, ignoring",
+                label
+            );
+            return false;
+        };
+        let (bind_addr, bind_port) = (cfg.bind_addr, cfg.bind_port);
+
+        // Bind the new listener first so a failure leaves the old one intact.
+        // A random port (0) always yields a fresh free port. For a fixed port
+        // the old listener still holds it, so we drop the old one first and
+        // then rebind the same port.
+        let mut new_server = match bind(bind_addr, bind_port) {
+            Ok(s) => s,
+            Err(ref e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+                if let Some(mut old) = slot.take() {
+                    let _ = old.deregister(poll);
+                }
+                match bind(bind_addr, bind_port) {
+                    Ok(s) => s,
+                    Err(e) => {
+                        error!(
+                            "force_release: failed to re-bind {} listener on port {}: {}",
+                            label, bind_port, e
+                        );
+                        return false;
+                    }
+                }
+            }
+            Err(e) => {
+                error!(
+                    "force_release: failed to bind new {} listener on port {}: {} — keeping existing server",
+                    label, bind_port, e
+                );
+                return false;
+            }
+        };
+
+        if let Err(e) = new_server.register(poll, token) {
+            error!(
+                "force_release: failed to register new {} listener: {}",
+                label, e
+            );
+            return false;
+        }
+
+        // Swap in the new listener; deregister and drop the old one (if the
+        // fixed-port path above did not already take it).
+        if let Some(mut old) = slot.replace(new_server) {
+            let _ = old.deregister(poll);
+        }
+        true
+    }
+
+    fn write_port_files(&self) {
+        Self::write_port_file(self.rw_config.as_ref(), self.server.as_ref(), "RW");
+        Self::write_port_file(
+            self.ws_rw_config.as_ref(),
+            self.ws_server.as_ref(),
+            "WebSocket RW",
+        );
+    }
+
     /// Write the current read-write port (and pid) to the configured port file,
     /// atomically (write to a temp file in the same directory, then rename).
     /// No-op if there is no port file or no RW server.
-    fn write_port_file(&self) {
-        let Some(path) = self.rw_config.as_ref().and_then(|c| c.port_file.as_ref()) else {
+    fn write_port_file(cfg: Option<&RwConfig>, server: Option<&TcpServer>, label: &str) {
+        let Some(path) = cfg.and_then(|c| c.port_file.as_ref()) else {
             return;
         };
-        let Some(port) = self.server.as_ref().and_then(|s| s.port().ok()) else {
+        let Some(port) = server.and_then(|s| s.port().ok()) else {
             return;
         };
 
@@ -268,9 +347,19 @@ impl IoHub {
             .and_then(|_| std::fs::rename(&tmp, path));
 
         match write_result {
-            Ok(()) => info!("Wrote RW port file {}: port={}", path.display(), port),
+            Ok(()) => info!(
+                "Wrote {} port file {}: port={}",
+                label,
+                path.display(),
+                port
+            ),
             Err(e) => {
-                error!("Failed to write RW port file {}: {}", path.display(), e);
+                error!(
+                    "Failed to write {} port file {}: {}",
+                    label,
+                    path.display(),
+                    e
+                );
                 let _ = std::fs::remove_file(&tmp);
             }
         }
@@ -435,6 +524,20 @@ impl IoHub {
         }
     }
 
+    /// Accept all pending connections on `server`.
+    ///
+    /// Must loop until WouldBlock because mio uses edge-triggered epoll.
+    /// A single edge may signal multiple pending connections.
+    fn accept_all(server: &mut Option<TcpServer>) -> Vec<Box<dyn IoInstance>> {
+        let mut new_clients = Vec::new();
+        if let Some(s) = server {
+            while let Some(c) = s.accept() {
+                new_clients.push(c);
+            }
+        }
+        new_clients
+    }
+
     pub fn handle_event(&mut self, event: &Event) -> Result<()> {
         let token_event = event.token();
         trace!("handle_event");
@@ -483,14 +586,7 @@ impl IoHub {
                 }
             }
         } else if token_event == TOKEN_SERVER {
-            // Must loop until WouldBlock because mio uses edge-triggered epoll.
-            // A single edge may signal multiple pending connections.
-            let mut new_clients = Vec::new();
-            if let Some(s) = &mut self.server {
-                while let Some(c) = s.accept() {
-                    new_clients.push(c);
-                }
-            }
+            let new_clients = Self::accept_all(&mut self.server);
             for c in new_clients {
                 self.add(c)?;
             }
@@ -498,12 +594,17 @@ impl IoHub {
             // Read-only listen-in clients. Same accept path as the RW server;
             // the accepted clients are tagged read-only so their input is
             // discarded and they are immune to force-release.
-            let mut new_clients = Vec::new();
-            if let Some(s) = &mut self.ro_server {
-                while let Some(c) = s.accept() {
-                    new_clients.push(c);
-                }
+            let new_clients = Self::accept_all(&mut self.ro_server);
+            for c in new_clients {
+                self.add(c)?;
             }
+        } else if token_event == TOKEN_WS_SERVER {
+            let new_clients = Self::accept_all(&mut self.ws_server);
+            for c in new_clients {
+                self.add(c)?;
+            }
+        } else if token_event == TOKEN_WS_RO_SERVER {
+            let new_clients = Self::accept_all(&mut self.ws_ro_server);
             for c in new_clients {
                 self.add(c)?;
             }
@@ -642,13 +743,23 @@ impl IoHub {
 
 impl Drop for IoHub {
     fn drop(&mut self) {
-        // Remove the RW port file on shutdown so the reservation system does
+        // Remove the RW port files on shutdown so the reservation system does
         // not attempt to connect to a port that is no longer served.
-        if let Some(path) = self.rw_config.as_ref().and_then(|c| c.port_file.as_ref()) {
-            match std::fs::remove_file(path) {
-                Ok(()) => info!("Removed RW port file {}", path.display()),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => error!("Failed to remove RW port file {}: {}", path.display(), e),
+        for (cfg, label) in [
+            (self.rw_config.as_ref(), "RW"),
+            (self.ws_rw_config.as_ref(), "WebSocket RW"),
+        ] {
+            if let Some(path) = cfg.and_then(|c| c.port_file.as_ref()) {
+                match std::fs::remove_file(path) {
+                    Ok(()) => info!("Removed {} port file {}", label, path.display()),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => error!(
+                        "Failed to remove {} port file {}: {}",
+                        label,
+                        path.display(),
+                        e
+                    ),
+                }
             }
         }
     }

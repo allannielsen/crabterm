@@ -46,14 +46,25 @@ device. RO clients are:
 > annotated* output (RX/TX framing, hex escapes) intended for debugging. The RO
 > socket is a byte-for-byte raw mirror suitable for a human to "watch along".
 
+### WebSocket sockets (`--ws-rw-port`, `--ws-ro-port`, `--ws-rw-port-file`)
+
+For clients that cannot open a raw TCP socket (browsers, JavaScript
+applications) every socket above has a WebSocket counterpart with the same
+semantics: `--ws-rw-port` (alias `--ws-port`) / `--ws-rw-port-file` for the
+reserver, and `--ws-ro-port` for observers. Device output is sent as binary
+frames. The WebSocket RW socket is also a **target of force-release**, and the
+WebSocket RO socket is untouched by it.
+
 ### Force-release (`SIGUSR1`)
 
 On `SIGUSR1`, crabterm:
 
 1. Binds a fresh RW listener — a **new random port** if `--rw-port 0`, or the
-   **same port** if a fixed port was configured.
-2. Tears down the old RW listener and **disconnects all connected RW clients**.
-3. Rewrites `--rw-port-file` with the new port.
+   **same port** if a fixed port was configured. The same is done for the
+   WebSocket RW listener if `--ws-rw-port` is used.
+2. Tears down the old RW listeners and **disconnects all connected RW clients**
+   (TCP and WebSocket; WebSocket clients get a close frame, code 1001).
+3. Rewrites `--rw-port-file` and `--ws-rw-port-file` with the new ports.
 4. Leaves the RO clients, the local console, the device connection, and the
    device monitor completely untouched.
 
@@ -154,13 +165,14 @@ kill -USR1 "$pid"           # RW client is disconnected, port rotates
   fixed `--rw-port`, force-release re-binds the same port but still disconnects
   all RW clients — a plain "kick everyone off" that needs no port file.
 - **The port file requires an RW server.** Passing `--rw-port-file` without
-  `--rw-port` (or `-p`) is an error.
+  `--rw-port` (or `-p`) is an error; likewise `--ws-rw-port-file` without
+  `--ws-rw-port` (or `--ws-port`).
 - **Bind address.** The RW and RO sockets listen on `0.0.0.0` by default.
   `--bind-address` (for example `127.0.0.1` when the reservation system runs
   on the same host) restricts both, and the RW listener re-bound on
   force-release uses the same address.
-- **Headless.** `--headless` requires at least one of `--rw-port`/`-p` or
-  `--ro-port`.
+- **Headless.** `--headless` requires at least one of `--rw-port`/`-p`,
+  `--ro-port`, `--ws-rw-port`/`--ws-port` or `--ws-ro-port`.
 - **Stability.** Force-release upholds the flow-control requirements in
   [requirements.md](requirements.md): the device connection is never touched
   (R2), and slow RO/RW clients are still disconnected on write failure (R3/R5).

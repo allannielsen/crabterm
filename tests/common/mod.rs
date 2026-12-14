@@ -63,10 +63,61 @@ macro_rules! tprintln {
     }};
 }
 
-/// Helper to find an available port
+/// Serializes "a probe listener is open" against "a child process is forked".
+///
+/// A forked child briefly holds copies of every fd the parent has open (until
+/// it execs). If that includes the listener `find_available_port` is probing
+/// with, the port keeps accepting connections for a moment after it was
+/// released, and a test's `wait_for_port` can connect to that instead of to
+/// its own crabterm.
+static FORK_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// Hold this while forking a process outside of `CrabtermBuilder::spawn`.
+pub fn fork_guard() -> std::sync::MutexGuard<'static, ()> {
+    FORK_LOCK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Record `port` as taken. Returns false if it already was.
+///
+/// The OS likes to hand a just-released port straight to the next caller, so
+/// without this parallel tests end up with the same number.
+fn claim_port(port: u16) -> bool {
+    static CLAIMED: std::sync::Mutex<Vec<u16>> = std::sync::Mutex::new(Vec::new());
+
+    let mut claimed = CLAIMED.lock().unwrap();
+    if claimed.contains(&port) {
+        return false;
+    }
+    claimed.push(port);
+    true
+}
+
+/// Helper to find an available port.
+///
+/// The port is released again before the caller uses it. Within one test
+/// binary it is never returned twice, and never collides with a listener
+/// from `bind_listener`.
 pub async fn find_available_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    listener.local_addr().unwrap().port()
+    loop {
+        let _no_fork = fork_guard();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        if claim_port(port) {
+            return port;
+        }
+    }
+}
+
+/// Bind a loopback listener on an OS-assigned port (e.g. a stand-in device).
+/// Use this rather than binding port 0 directly in tests that also use
+/// `find_available_port`, so the two cannot be given the same port.
+pub async fn bind_listener() -> TcpListener {
+    loop {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        if claim_port(listener.local_addr().unwrap().port()) {
+            return listener;
+        }
+    }
 }
 
 /// Wait for a TCP port to become available
@@ -173,6 +224,10 @@ pub struct CrabtermBuilder {
     rw_port: Option<u16>,
     ro_port: Option<u16>,
     rw_port_file: Option<PathBuf>,
+    ws_port: Option<u16>,
+    ws_rw_port: Option<u16>,
+    ws_ro_port: Option<u16>,
+    ws_rw_port_file: Option<PathBuf>,
     bind_address: Option<String>,
     device_monitor_port: Option<u16>,
     use_echo_device: bool,
@@ -235,6 +290,30 @@ impl CrabtermBuilder {
         self
     }
 
+    /// WebSocket port (--ws-port, alias for --ws-rw-port).
+    pub fn ws_port(mut self, port: u16) -> Self {
+        self.ws_port = Some(port);
+        self
+    }
+
+    /// Read-write WebSocket port (--ws-rw-port). Use 0 for a random port.
+    pub fn ws_rw_port(mut self, port: u16) -> Self {
+        self.ws_rw_port = Some(port);
+        self
+    }
+
+    /// Read-only WebSocket port (--ws-ro-port).
+    pub fn ws_ro_port(mut self, port: u16) -> Self {
+        self.ws_ro_port = Some(port);
+        self
+    }
+
+    /// Path to publish the current read-write WebSocket port to (--ws-rw-port-file).
+    pub fn ws_rw_port_file(mut self, path: PathBuf) -> Self {
+        self.ws_rw_port_file = Some(path);
+        self
+    }
+
     /// Address the TCP servers listen on (--bind-address).
     pub fn bind_address(mut self, addr: &str) -> Self {
         self.bind_address = Some(addr.to_string());
@@ -291,6 +370,18 @@ impl CrabtermBuilder {
         if let Some(path) = &self.rw_port_file {
             cmd.arg("--rw-port-file").arg(path);
         }
+        if let Some(port) = self.ws_port {
+            cmd.arg("--ws-port").arg(port.to_string());
+        }
+        if let Some(port) = self.ws_rw_port {
+            cmd.arg("--ws-rw-port").arg(port.to_string());
+        }
+        if let Some(port) = self.ws_ro_port {
+            cmd.arg("--ws-ro-port").arg(port.to_string());
+        }
+        if let Some(path) = &self.ws_rw_port_file {
+            cmd.arg("--ws-rw-port-file").arg(path);
+        }
         if let Some(addr) = &self.bind_address {
             cmd.arg("--bind-address").arg(addr);
         }
@@ -327,11 +418,13 @@ impl CrabtermBuilder {
 
         tprintln!("Spawning: {:?}", cmd);
 
-        let child = cmd
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .expect("Failed to spawn crabterm");
+        let child = {
+            let _no_probe = fork_guard();
+            cmd.stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("Failed to spawn crabterm")
+        };
 
         CrabtermProcess {
             child,

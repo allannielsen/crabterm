@@ -3,6 +3,8 @@ pub mod echo_device;
 pub mod serial_device;
 pub mod tcp_device;
 pub mod tcp_server;
+pub mod websocket;
+pub mod ws_client;
 
 pub use console::Console;
 pub use echo_device::EchoDevice;

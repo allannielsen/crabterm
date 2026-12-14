@@ -172,6 +172,36 @@ fn main() -> std::io::Result<()> {
                 .num_args(1),
         )
         .arg(
+            Arg::new("ws-port")
+                .long("ws-port")
+                .value_name("PORT")
+                .help("WebSocket port to listen on (alias for --ws-rw-port)")
+                .value_parser(value_parser!(u16))
+                .conflicts_with("ws-rw-port"),
+        )
+        .arg(
+            Arg::new("ws-rw-port")
+                .long("ws-rw-port")
+                .value_name("PORT")
+                .help("Read-write WebSocket port (binary frames). 0 = OS-assigned random port")
+                .value_parser(value_parser!(u16)),
+        )
+        .arg(
+            Arg::new("ws-ro-port")
+                .long("ws-ro-port")
+                .value_name("PORT")
+                .help("Read-only WebSocket port: clients receive device output; their input is discarded")
+                .value_parser(value_parser!(u16)),
+        )
+        .arg(
+            Arg::new("ws-rw-port-file")
+                .long("ws-rw-port-file")
+                .value_name("PATH")
+                .help("Publish the current read-write WebSocket port (and pid) to this file; rewritten on force-release (SIGUSR1), deleted on shutdown")
+                .value_parser(clap::value_parser!(PathBuf))
+                .num_args(1),
+        )
+        .arg(
             Arg::new("device-monitor-port")
                 .long("device-monitor-port")
                 .value_name("PORT")
@@ -396,6 +426,62 @@ fn main() -> std::io::Result<()> {
         ro_server = Some(s);
     }
 
+    // WebSocket servers. Same options as for the TCP servers above.
+    let ws_rw_port = matches
+        .get_one::<u16>("ws-rw-port")
+        .or_else(|| matches.get_one::<u16>("ws-port"))
+        .copied();
+
+    let ws_rw_port_file = matches.get_one::<PathBuf>("ws-rw-port-file").cloned();
+
+    if ws_rw_port_file.is_some() && ws_rw_port.is_none() {
+        raw_print!(
+            "{}",
+            expand_template(
+                &announce_template,
+                "Local",
+                "Error: --ws-rw-port-file requires --ws-rw-port (or --ws-port)"
+            )
+        );
+        std::process::exit(1);
+    }
+
+    let mut ws_server: Option<TcpServer> = None;
+    let mut ws_rw_config: Option<RwConfig> = None;
+    if let Some(port) = ws_rw_port {
+        let s = TcpServer::new_ws(bind_addr, port)?;
+        let actual_port = s.port()?;
+        raw_print!(
+            "{}",
+            expand_template(
+                &announce_template,
+                "Local",
+                &format!("WebSocket listening at port: {}", actual_port)
+            )
+        );
+        ws_server = Some(s);
+        ws_rw_config = Some(RwConfig {
+            bind_addr,
+            bind_port: port,
+            port_file: ws_rw_port_file,
+        });
+    }
+
+    let mut ws_ro_server: Option<TcpServer> = None;
+    if let Some(port) = matches.get_one::<u16>("ws-ro-port") {
+        let s = TcpServer::new_ws_ro(bind_addr, *port)?;
+        let actual_port = s.port()?;
+        raw_print!(
+            "{}",
+            expand_template(
+                &announce_template,
+                "Local",
+                &format!("WebSocket read-only listening at port: {}", actual_port)
+            )
+        );
+        ws_ro_server = Some(s);
+    }
+
     let device: Box<dyn IoInstance> = if let Some(dev) = matches
         .get_one::<DeviceMode>("device")
         .or_else(|| matches.get_one::<DeviceMode>("devicepos"))
@@ -435,13 +521,18 @@ fn main() -> std::io::Result<()> {
 
     let headless = matches.get_flag("headless");
 
-    if headless && server.is_none() && ro_server.is_none() {
+    if headless
+        && server.is_none()
+        && ro_server.is_none()
+        && ws_server.is_none()
+        && ws_ro_server.is_none()
+    {
         raw_print!(
             "{}",
             expand_template(
                 &announce_template,
                 "Local",
-                "Error: --headless requires --rw-port (or -p/--port) or --ro-port"
+                "Error: --headless requires --rw-port (or -p/--port), --ro-port, --ws-rw-port (or --ws-port) or --ws-ro-port"
             )
         );
         std::process::exit(1);
@@ -496,6 +587,9 @@ fn main() -> std::io::Result<()> {
         server,
         rw_config,
         ro_server,
+        ws_server,
+        ws_rw_config,
+        ws_ro_server,
         monitor,
         announce,
         announce_template,

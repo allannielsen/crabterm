@@ -1,3 +1,4 @@
+use crate::io::ws_client::WsClient;
 use crate::traits::{IoInstance, IoResult};
 use log::{error, info};
 use mio::net::{TcpListener, TcpStream};
@@ -8,26 +9,43 @@ use std::net::{IpAddr, Shutdown, SocketAddr};
 pub struct TcpServer {
     listener: TcpListener,
     read_only: bool,
+    /// Accepted connections speak WebSocket instead of raw TCP.
+    websocket: bool,
 }
 
 impl TcpServer {
     pub fn new(ip: IpAddr, port: u16) -> Result<Self> {
-        Self::bind(ip, port, false)
+        Self::bind(ip, port, false, false)
     }
 
     /// Create a read-only server. Clients accepted from it have their input
     /// drained and discarded (never forwarded to the device).
     pub fn new_ro(ip: IpAddr, port: u16) -> Result<Self> {
-        Self::bind(ip, port, true)
+        Self::bind(ip, port, true, false)
     }
 
-    fn bind(ip: IpAddr, port: u16, read_only: bool) -> Result<Self> {
+    /// Create a read-write server whose clients speak WebSocket.
+    pub fn new_ws(ip: IpAddr, port: u16) -> Result<Self> {
+        Self::bind(ip, port, false, true)
+    }
+
+    /// Create a read-only server whose clients speak WebSocket.
+    pub fn new_ws_ro(ip: IpAddr, port: u16) -> Result<Self> {
+        Self::bind(ip, port, true, true)
+    }
+
+    fn bind(ip: IpAddr, port: u16, read_only: bool, websocket: bool) -> Result<Self> {
         let listener = TcpListener::bind(SocketAddr::new(ip, port))?;
-        info!("Listening on {}", listener.local_addr()?);
+        if websocket {
+            info!("Listening on {} (WebSocket)", listener.local_addr()?);
+        } else {
+            info!("Listening on {}", listener.local_addr()?);
+        }
 
         Ok(TcpServer {
             listener,
             read_only,
+            websocket,
         })
     }
 
@@ -51,6 +69,9 @@ impl TcpServer {
             Ok((stream, addr)) => {
                 info!("{}: New client connected", addr);
                 let _ = stream.set_nodelay(true);
+                if self.websocket {
+                    return Some(Box::new(WsClient::new(stream, addr, self.read_only)));
+                }
                 let client = TcpClient {
                     stream,
                     addr,

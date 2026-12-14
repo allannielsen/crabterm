@@ -14,6 +14,7 @@ minicom.
 - TCP server mode (expose a serial port over the network)
 - Multiple simultaneous TCP clients
 - Separate read-write and read-only ("listen-in") server ports
+- WebSocket server ports, so browser/JavaScript applications can attach
 - Force-release (`SIGUSR1`) for reservation systems — reclaim a hung session
   without disturbing observers
 - Echo mode for testing without hardware
@@ -55,6 +56,30 @@ crabterm /dev/ttyUSB0 -p 4000 --bind-address 127.0.0.1
 
 All TCP servers listen on `0.0.0.0` by default. `--bind-address` (or
 `set bind-address` in the config file) selects another IPv4 or IPv6 address.
+
+## WebSocket
+
+`--ws-rw-port`, `--ws-ro-port` and `--ws-rw-port-file` (and `--ws-port` as
+alias for `--ws-rw-port`) work like their TCP counterparts but speak WebSocket,
+so a JavaScript application can connect directly:
+
+```bash
+crabterm /dev/ttyUSB0 --ws-port 8080
+```
+
+```js
+const ws = new WebSocket("ws://localhost:8080");
+ws.binaryType = "arraybuffer";
+ws.onmessage = (e) => console.log(new TextDecoder().decode(e.data)); // device output
+ws.onopen = () => ws.send("help\r\n");                              // sent to the device
+```
+
+Device output is sent as **binary frames** (serial data is not necessarily
+UTF-8; use a streaming `TextDecoder`, or hand the bytes to e.g. xterm.js).
+Both text and binary frames from the client are forwarded to the device as raw
+bytes. There is no TLS (`wss://`), authentication or origin checking, so only
+use it in trusted environments. `SIGUSR1` rotates the WebSocket read-write port
+together with the TCP one.
 
 ## Reservable server (reserve / release / listen-in)
 
