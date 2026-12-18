@@ -35,6 +35,8 @@ pub struct DeviceMonitor {
     record_start_time: Option<chrono::DateTime<Local>>,
     token_start: usize,
     record_active: bool,
+    pending: Vec<u8>,
+    queue_limit: usize,
 }
 
 impl DeviceMonitor {
@@ -52,6 +54,8 @@ impl DeviceMonitor {
             record_start_time: None,
             token_start,
             record_active: false,
+            pending: Vec::new(),
+            queue_limit: crate::io::tcp_server::DEFAULT_QUEUE_LIMIT,
         })
     }
 
@@ -62,6 +66,7 @@ impl DeviceMonitor {
     pub fn accept(&mut self, poll: &mut Poll) -> std::io::Result<()> {
         while let Some(mut client) = self.server.accept() {
             let token = Token(self.token_start + self.clients.len());
+            client.set_queue_limit(self.queue_limit);
             client.connect(poll, token)?;
             self.clients.insert(token, client);
         }
@@ -122,12 +127,40 @@ impl DeviceMonitor {
     }
 
     fn broadcast(&mut self, msg: &str) {
-        if msg.is_empty() {
+        if !self.clients.is_empty() {
+            self.pending.extend_from_slice(msg.as_bytes());
+        }
+    }
+
+    pub fn set_queue_limit(&mut self, limit: usize) {
+        self.queue_limit = limit;
+    }
+
+    pub fn has_client(&self, token: Token) -> bool {
+        self.clients.contains_key(&token)
+    }
+
+    pub fn send_queued(&mut self, token: Token) {
+        if let Some(client) = self.clients.get_mut(&token) {
+            client.send_queued();
+            if !client.connected() {
+                self.clients.remove(&token);
+            }
+        }
+    }
+
+    pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    pub fn flush(&mut self) {
+        if self.pending.is_empty() {
             return;
         }
+        let buf = std::mem::take(&mut self.pending);
         let mut disconnected = Vec::new();
         for (token, client) in self.clients.iter_mut() {
-            if client.write_all(msg.as_bytes()) == 0 {
+            if client.write_all(&buf) == 0 {
                 disconnected.push(*token);
             }
         }

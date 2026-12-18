@@ -48,6 +48,10 @@ Clients that cannot consume data at the rate the device produces it shall be
 disconnected. This prevents a single slow client from affecting other clients or
 the device.
 
+Output a client has not read yet is queued per client, and a client counts as
+too slow once more than `--client-queue-limit` bytes are queued. A client that
+only pauses for a while is therefore not disconnected.
+
 The client may choose to reconnect.
 
 ### R4: Backpressure (Client → Device Direction)

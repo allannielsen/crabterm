@@ -30,7 +30,7 @@ impl TestHarness {
             .log_level(log_level)
             .spawn();
 
-        let (device_socket, _) = timeout(Duration::from_secs(2), device_listener.accept())
+        let (device_socket, _) = timeout(Duration::from_secs(10), device_listener.accept())
             .await
             .expect("Timeout waiting for crabterm to connect to device")
             .unwrap();
@@ -220,7 +220,10 @@ async fn test_slow_client_does_not_backpressure_device() {
 
     // Connect a client that will never read
     let _slow_client = TcpStream::connect(format!("127.0.0.1:{}", crabterm_port)).unwrap();
-    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(
+        crabterm.wait_for_log(" registered", 1, 10000).await,
+        "slow client should be registered"
+    );
 
     // Send 8MB from the device into crabterm
     let chunk = vec![b'X'; 1024];
@@ -260,6 +263,10 @@ async fn test_slow_client_does_not_backpressure_device() {
 
     // Verify crabterm closed the slow client's socket.
     // Read everything available — we should hit EOF well before 8MB.
+    assert!(
+        crabterm.wait_for_log("Client too slow", 1, 10000).await,
+        "crabterm should drop the slow client"
+    );
     let mut slow_client = _slow_client;
     slow_client.set_nonblocking(false).unwrap();
     slow_client

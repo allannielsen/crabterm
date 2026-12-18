@@ -89,6 +89,20 @@ pub trait IoInstance {
         self.flush();
     }
 
+    /// Write output queued by earlier writes. Called when the instance
+    /// becomes writable. Default is a no-op for instances without a queue.
+    fn send_queued(&mut self) {}
+
+    /// Set how many bytes of output may be queued before the instance is
+    /// disconnected. Default is a no-op for instances without a queue.
+    fn set_queue_limit(&mut self, _limit: usize) {}
+
+    /// Stop or resume READABLE events, so that input collects in the kernel
+    /// while paused and is read in one go when resumed. Default is a no-op.
+    fn set_read_paused(&mut self, _poll: &mut Poll, _paused: bool) -> Result<()> {
+        Ok(())
+    }
+
     /// Request WRITABLE interest from the poll loop so that the caller is
     /// notified when the underlying socket can accept data again.
     /// Default is a no-op for devices that don't support this.

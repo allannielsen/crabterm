@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use crate::io::TcpServer;
+use crate::io::tcp_server::DEFAULT_QUEUE_LIMIT;
 use crate::keybind::Action;
 use crate::monitor::DeviceMonitor;
 use crate::traits::{
@@ -78,7 +79,32 @@ pub struct IoHub {
 
     /// Template for announcements (e.g. "MSG-%m")
     announce_template: String,
+
+    /// Device output not yet written to the clients. Serial adapters may
+    /// deliver one byte per read, so output is collected and written in
+    /// batches, which keeps every TCP segment from carrying a single byte.
+    pending_output: Vec<u8>,
+
+    /// Minimum time between two writes of device output to the clients.
+    /// Zero writes every device read right away.
+    flush_interval: Duration,
+
+    /// When device output was last written to the clients.
+    last_flush: Option<Instant>,
+
+    /// Bytes of output each TCP client may have queued before it is
+    /// disconnected as too slow.
+    queue_limit: usize,
+
+    /// When device reads paused by `pause_device_reads` resume.
+    device_read_resume: Option<Instant>,
 }
+
+const OUTPUT_BATCH_MAX: usize = 4096;
+
+const MAX_READ_PAUSE: Duration = Duration::from_millis(50);
+
+const DEFAULT_FLUSH_INTERVAL: Duration = Duration::from_millis(10);
 
 impl IoHub {
     #[allow(clippy::too_many_arguments)]
@@ -118,6 +144,11 @@ impl IoHub {
             pending_device_write: Vec::new(),
             last_device_status_msg: None,
             announce_template,
+            pending_output: Vec::new(),
+            flush_interval: DEFAULT_FLUSH_INTERVAL,
+            last_flush: None,
+            queue_limit: DEFAULT_QUEUE_LIMIT,
+            device_read_resume: None,
         };
 
         if let Some(s) = &mut io_hub.server {
@@ -159,8 +190,10 @@ impl IoHub {
     }
 
     pub fn add(&mut self, mut instance: Box<dyn IoInstance>) -> Result<()> {
+        self.flush_output();
         let token = self.next_free_token();
         let addr = instance.addr_as_string();
+        instance.set_queue_limit(self.queue_limit);
 
         if let Err(e) = instance.connect(&mut self.poll, token) {
             error!("Hub({:?}): {} Failed to register {}", token, addr, e);
@@ -192,6 +225,8 @@ impl IoHub {
             info!("force_release: no read-write server configured, ignoring");
             return;
         }
+
+        self.flush_output();
 
         let rw_rebound = Self::rebind(
             &mut self.poll,
@@ -227,6 +262,7 @@ impl IoHub {
                     token,
                     client.addr_as_string()
                 );
+                client.send_queued();
                 client.disconnect(&mut self.poll);
             }
         }
@@ -369,7 +405,137 @@ impl IoHub {
         self.all_clients_announce(&msg);
     }
 
+    pub fn set_flush_interval(&mut self, interval: Duration) {
+        self.flush_interval = interval;
+    }
+
+    pub fn set_queue_limit(&mut self, limit: usize) {
+        self.queue_limit = limit;
+        if let Some(m) = &mut self.monitor {
+            m.set_queue_limit(limit);
+        }
+    }
+
+    fn has_pending_output(&self) -> bool {
+        !self.pending_output.is_empty() || self.monitor.as_ref().is_some_and(|m| m.has_pending())
+    }
+
+    /// Write pending output now if it is due: the batch is full, or nothing
+    /// was written during the last `flush_interval`. An isolated byte, such as
+    /// the echo of a keystroke, is therefore not delayed.
+    fn maybe_flush_output(&mut self) {
+        if !self.has_pending_output() {
+            return;
+        }
+        let due = self.pending_output.len() >= OUTPUT_BATCH_MAX
+            || self
+                .last_flush
+                .is_none_or(|t| t.elapsed() >= self.flush_interval);
+        if due {
+            self.flush_output();
+        }
+    }
+
+    fn flush_output(&mut self) {
+        if !self.has_pending_output() {
+            return;
+        }
+        let buf = std::mem::take(&mut self.pending_output);
+        if !buf.is_empty() {
+            for (_, client) in self.instances.iter_mut() {
+                if client.connected() {
+                    client.write_all(&buf);
+                }
+            }
+        }
+        if let Some(m) = &mut self.monitor {
+            m.flush();
+        }
+        self.last_flush = Some(Instant::now());
+    }
+
+    fn output_timeout(&self) -> Option<Duration> {
+        if !self.has_pending_output() {
+            return None;
+        }
+        Some(self.last_flush.map_or(Duration::ZERO, |t| {
+            self.flush_interval.saturating_sub(t.elapsed())
+        }))
+    }
+
+    /// Read the device until WouldBlock. Returns true if data was read.
+    fn read_device(&mut self) -> bool {
+        let mut got_data = false;
+        // Must loop until WouldBlock because mio uses edge-triggered epoll.
+        // A single edge may signal multiple readable chunks.
+        loop {
+            match self.device.read() {
+                Ok(IoResult::Data(buf)) => {
+                    got_data = true;
+                    if let Some(m) = &mut self.monitor {
+                        m.rx(&buf);
+                    }
+                    self.pending_output.extend_from_slice(&buf);
+                    if self.pending_output.len() >= OUTPUT_BATCH_MAX {
+                        self.flush_output();
+                    }
+                }
+                Ok(IoResult::None) => {
+                    self.maybe_flush_output();
+                    break;
+                }
+                Ok(IoResult::Action(_)) => {}
+                Err(e) => {
+                    let msg = format!("{}: {}", self.device.addr_as_string(), e);
+                    self.last_device_status_msg = Some(msg.clone());
+                    self.all_clients_str(msg);
+                    break;
+                }
+            }
+        }
+        got_data
+    }
+
+    /// Stop reading the device until the next flush is due. Device output
+    /// that arrives meanwhile would not be written before then anyway, so it
+    /// is left in the kernel and read in one go, instead of waking up for
+    /// every byte of an adapter that sends one byte per USB packet.
+    fn pause_device_reads(&mut self) {
+        let Some(last) = self.last_flush else {
+            return;
+        };
+        let due = last + self.flush_interval;
+        let now = Instant::now();
+        if due <= now {
+            return;
+        }
+        if let Err(e) = self.device.set_read_paused(&mut self.poll, true) {
+            error!("Failed to pause device reads: {}", e);
+            return;
+        }
+        self.device_read_resume = Some(due.min(now + MAX_READ_PAUSE));
+    }
+
+    /// Resume reading the device once the pause is over, and read what
+    /// arrived meanwhile.
+    fn resume_device_reads_if_due(&mut self) {
+        let Some(at) = self.device_read_resume else {
+            return;
+        };
+        if Instant::now() < at {
+            return;
+        }
+        self.device_read_resume = None;
+        if let Err(e) = self.device.set_read_paused(&mut self.poll, false) {
+            error!("Failed to resume device reads: {}", e);
+        }
+        if self.read_device() {
+            self.pause_device_reads();
+        }
+    }
+
     fn all_clients_announce(&mut self, msg: &str) {
+        self.flush_output();
         info!("Announce: {}", msg.trim());
         if self.announce {
             for (_, client) in self.instances.iter_mut() {
@@ -382,9 +548,13 @@ impl IoHub {
     /// registers WRITABLE interest when the device cannot accept the data.
     /// Unwritten bytes are saved in `pending_device_write` to avoid data loss.
     fn forward_to_device(&mut self, bytes: &[u8]) {
+        if self.device_read_resume.is_some() {
+            self.read_device();
+        }
         if let Some(m) = &mut self.monitor {
             m.tx(bytes);
         }
+        self.maybe_flush_output();
         Self::try_device_write(
             &mut *self.device,
             &mut self.pending_device_write,
@@ -561,29 +731,8 @@ impl IoHub {
                 }
             }
 
-            // Must loop until WouldBlock because mio uses edge-triggered epoll.
-            // A single edge may signal multiple readable chunks.
-            loop {
-                match self.device.read() {
-                    Ok(IoResult::Data(buf)) => {
-                        if let Some(m) = &mut self.monitor {
-                            m.rx(&buf);
-                        }
-                        for (_, client) in self.instances.iter_mut() {
-                            if client.connected() {
-                                client.write_all(&buf);
-                            }
-                        }
-                    }
-                    Ok(IoResult::None) => break,
-                    Ok(IoResult::Action(_)) => {}
-                    Err(e) => {
-                        let msg = format!("{}: {}", self.device.addr_as_string(), e);
-                        self.last_device_status_msg = Some(msg.clone());
-                        self.all_clients_str(msg);
-                        break;
-                    }
-                }
+            if self.read_device() {
+                self.pause_device_reads();
             }
         } else if token_event == TOKEN_SERVER {
             let new_clients = Self::accept_all(&mut self.server);
@@ -626,9 +775,20 @@ impl IoHub {
                 }
             }
         } else if self.instances.contains_key(&token_event) {
+            if event.is_writable()
+                && let Some(client) = self.instances.get_mut(&token_event)
+            {
+                client.send_queued();
+            }
             // NOTICE: The 'console' is also a client
             if !self.device_write_blocked {
                 self.drain_client(token_event);
+            }
+        } else if let Some(m) = &mut self.monitor
+            && m.has_client(token_event)
+        {
+            if event.is_writable() {
+                m.send_queued(token_event);
             }
         } else {
             // With edge-triggered epoll, stale events can arrive for tokens that were
@@ -667,6 +827,7 @@ impl IoHub {
         loop {
             if self.device.disconnect_needed() {
                 self.device.disconnect(&mut self.poll);
+                self.device_read_resume = None;
                 // Keep device_write_blocked set — clients stay blocked until
                 // the device reconnects and can accept data again.
                 // Discard pending data — the device connection is gone.
@@ -682,6 +843,7 @@ impl IoHub {
                 let status_msg = match self.device.connect(&mut self.poll, TOKEN_DEV) {
                     Ok(()) => {
                         self.device_write_blocked = false;
+                        self.device_read_resume = None;
                         self.device.connected_announcement()
                     }
 
@@ -701,7 +863,11 @@ impl IoHub {
                 }
             }
 
-            match self.poll.poll(&mut events, Some(tick)) {
+            let mut timeout = self.output_timeout().map_or(tick, |t| t.min(tick));
+            if let Some(at) = self.device_read_resume {
+                timeout = timeout.min(at.saturating_duration_since(Instant::now()));
+            }
+            match self.poll.poll(&mut events, Some(timeout)) {
                 Ok(()) => {}
                 Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {
                     // EINTR - signal received, loop will continue and signal
@@ -726,9 +892,16 @@ impl IoHub {
             }
             trace!("Finished processing timeouts");
 
+            self.resume_device_reads_if_due();
+            self.maybe_flush_output();
+
             // Check if quit was requested
             trace!("Checking quit_requested: {}", self.quit_requested);
             if self.quit_requested {
+                self.flush_output();
+                for client in self.instances.values_mut() {
+                    client.send_queued();
+                }
                 info!("Quit requested - exiting hub.run()");
                 return Ok(());
             }

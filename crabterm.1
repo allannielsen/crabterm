@@ -94,6 +94,25 @@ binary frames and input is discarded. Never affected by force\-release.
 Like \fB\-\-rw\-port\-file\fR, but for the WebSocket read\-write port. Requires
 \fB\-\-ws\-rw\-port\fR (or \fB\-\-ws\-port\fR).
 .TP
+.B \-\-flush\-interval " " \fIMS\fR
+Collect device output for up to \fIMS\fR milliseconds before writing it to the
+TCP and WebSocket clients, the local console and the device monitor. Output is written right
+away when nothing was written during the last interval, so an isolated
+character such as the echo of a keystroke is not delayed. Serial adapters that
+deliver one byte per read would otherwise send one TCP segment per byte.
+While output is collected, crabterm also stops reading the device (for at
+most 50 ms), and reads what arrived meanwhile in one go, instead of waking up
+for every byte.
+\fB0\fR writes every device read right away. Default: \fB10\fR
+.TP
+.B \-\-client\-queue\-limit " " \fIBYTES\fR
+Output that a TCP client has not read yet is queued for it, so a client that
+pauses does not lose output and never slows down the device. A client with
+more than \fIBYTES\fR queued is disconnected as too slow, and the drop is
+logged as a warning. The default of \fB1048576\fR is about 90 seconds of
+output at 115200 baud. \fB0\fR disconnects a client as soon as its socket
+send buffer is full.
+.TP
 .BR \-b ", " \-\-baudrate " " \fIBAUDRATE\fR
 Set the baud rate for serial connections. Default: \fB115200\fR
 .TP

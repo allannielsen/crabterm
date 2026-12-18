@@ -39,7 +39,7 @@ impl ReleaseHarness {
             .log_level(LogLevel::Debug)
             .spawn();
 
-        let (device_socket, _) = timeout(Duration::from_secs(2), device_listener.accept())
+        let (device_socket, _) = timeout(Duration::from_secs(10), device_listener.accept())
             .await
             .expect("Timeout waiting for crabterm to connect to device")
             .unwrap();
@@ -274,7 +274,7 @@ async fn test_fixed_port_force_release() {
         .log_level(LogLevel::Debug)
         .spawn();
 
-    let (_device_socket, _) = timeout(Duration::from_secs(2), device_listener.accept())
+    let (_device_socket, _) = timeout(Duration::from_secs(10), device_listener.accept())
         .await
         .expect("Timeout waiting for device connect")
         .unwrap();

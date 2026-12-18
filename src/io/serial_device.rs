@@ -12,6 +12,8 @@ pub struct Connection {
 
     // Some USB devices sends a lot of old charters at connect - this is used to discard those.
     quarantine: bool,
+
+    read_paused: bool,
 }
 
 pub struct SerialDevice {
@@ -19,6 +21,7 @@ pub struct SerialDevice {
     baudrate: u32,
     zombie: bool,
     connection: Option<Connection>,
+    token: Option<Token>,
 }
 
 impl SerialDevice {
@@ -28,6 +31,7 @@ impl SerialDevice {
             baudrate,
             zombie: false,
             connection: None,
+            token: None,
         })
     }
 
@@ -49,6 +53,7 @@ impl IoInstance for SerialDevice {
             stream: serial,
             connected_at: Instant::now(),
             quarantine: true,
+            read_paused: false,
         };
 
         poll.registry()
@@ -57,6 +62,7 @@ impl IoInstance for SerialDevice {
         // Must be done after register(), as the connection must be closed by RAII if register
         // fails
         self.connection = Some(c);
+        self.token = Some(token);
 
         Ok(())
     }
@@ -70,7 +76,9 @@ impl IoInstance for SerialDevice {
     }
 
     fn disconnect(&mut self, poll: &mut Poll) {
-        if let Some(c) = &mut self.connection {
+        if let Some(c) = &mut self.connection
+            && !c.read_paused
+        {
             poll.registry()
                 .deregister(&mut c.stream)
                 .expect("BUG: Deregister failed!");
@@ -140,5 +148,25 @@ impl IoInstance for SerialDevice {
 
     fn addr_as_string(&self) -> String {
         self.path.clone()
+    }
+
+    fn set_read_paused(&mut self, poll: &mut Poll, paused: bool) -> Result<()> {
+        let (Some(c), Some(token)) = (&mut self.connection, self.token) else {
+            return Ok(());
+        };
+        if c.read_paused == paused {
+            return Ok(());
+        }
+        if paused {
+            poll.registry().deregister(&mut c.stream)?;
+        } else if let Err(e) = poll
+            .registry()
+            .register(&mut c.stream, token, Interest::READABLE)
+        {
+            self.zombie = true;
+            return Err(e);
+        }
+        c.read_paused = paused;
+        Ok(())
     }
 }

@@ -175,7 +175,8 @@ kill -USR1 "$pid"           # RW client is disconnected, port rotates
   `--ro-port`, `--ws-rw-port`/`--ws-port` or `--ws-ro-port`.
 - **Stability.** Force-release upholds the flow-control requirements in
   [requirements.md](requirements.md): the device connection is never touched
-  (R2), and slow RO/RW clients are still disconnected on write failure (R3/R5).
+  (R2), and slow RO/RW clients are still disconnected once their queued output
+  exceeds `--client-queue-limit` (R3/R5).
 - **Closing the listener is not enough on its own.** Already-accepted RW
   connections are separate sockets from the listener, so force-release
   explicitly closes each RW client in addition to rotating the listener.

@@ -230,6 +230,7 @@ pub struct CrabtermBuilder {
     ws_rw_port_file: Option<PathBuf>,
     bind_address: Option<String>,
     device_monitor_port: Option<u16>,
+    extra_args: Vec<String>,
     use_echo_device: bool,
     log_level: LogLevel,
     headless: bool,
@@ -326,6 +327,12 @@ impl CrabtermBuilder {
         self
     }
 
+    /// Append extra command line arguments
+    pub fn arg(mut self, arg: &str) -> Self {
+        self.extra_args.push(arg.to_string());
+        self
+    }
+
     /// Set the log level
     pub fn log_level(mut self, level: LogLevel) -> Self {
         self.log_level = level;
@@ -382,6 +389,7 @@ impl CrabtermBuilder {
         if let Some(path) = &self.ws_rw_port_file {
             cmd.arg("--ws-rw-port-file").arg(path);
         }
+        cmd.args(&self.extra_args);
         if let Some(addr) = &self.bind_address {
             cmd.arg("--bind-address").arg(addr);
         }
@@ -473,6 +481,18 @@ impl CrabtermProcess {
     /// Read the contents of the log file
     pub fn read_log(&self) -> String {
         std::fs::read_to_string(&self.log_file).unwrap_or_default()
+    }
+
+    /// Poll the log until at least `count` lines contain `pattern`
+    pub async fn wait_for_log(&self, pattern: &str, count: usize, timeout_ms: u64) -> bool {
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        while tokio::time::Instant::now() < deadline {
+            if self.grep_log(&[pattern]).len() >= count {
+                return true;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        false
     }
 
     /// Read and filter log lines containing any of the given patterns
